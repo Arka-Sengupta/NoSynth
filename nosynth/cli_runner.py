@@ -7,6 +7,8 @@ structured events for the GUI.
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import os
 import re
 import shutil
@@ -16,6 +18,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Callable
+
+NOAI_GIT_SPEC = "git+https://github.com/mertizci/noai-watermark.git"
 
 
 class OperationMode(str, Enum):
@@ -71,27 +75,50 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+def _candidate_noai_paths() -> list[Path]:
+    """Return filesystem locations where ``noai-watermark.exe`` may reside."""
+    py_dir = Path(sys.executable).resolve().parent
+    return [
+        py_dir / "noai-watermark.exe",
+        py_dir / "Scripts" / "noai-watermark.exe",
+        py_dir.parent / "Scripts" / "noai-watermark.exe",
+    ]
+
+
+def is_noai_installed() -> bool:
+    """Return True if ``noai-watermark`` CLI or package is installed."""
+    if shutil.which("noai-watermark"):
+        return True
+    if any(candidate.is_file() for candidate in _candidate_noai_paths()):
+        return True
+    return importlib.util.find_spec("noai_cli") is not None
+
+
+def find_python_executable() -> Path:
+    """Return ``python.exe`` alongside the current interpreter when available."""
+    py_dir = Path(sys.executable).resolve().parent
+    python_exe = py_dir / "python.exe"
+    if python_exe.is_file():
+        return python_exe
+    return Path(sys.executable)
+
+
 def find_noai_executable() -> list[str]:
     """Return the base command argv to invoke ``noai-watermark`` silently."""
     exe = shutil.which("noai-watermark")
     if exe:
         return [exe]
 
-    py_dir = Path(sys.executable).resolve().parent
-    candidates = [
-        py_dir / "noai-watermark.exe",
-        py_dir / "Scripts" / "noai-watermark.exe",
-        py_dir.parent / "Scripts" / "noai-watermark.exe",
-    ]
-    for candidate in candidates:
+    for candidate in _candidate_noai_paths():
         if candidate.is_file():
             return [str(candidate)]
 
-    # Fallback: invoke Python module directly with pythonw/python
-    python_exe = py_dir / "python.exe"
-    if not python_exe.is_file():
-        python_exe = Path(sys.executable)
-    return [str(python_exe), "-c", "import noai_cli, sys; sys.exit(noai_cli.main())"]
+    # Fallback: invoke Python module directly
+    return [
+        str(find_python_executable()),
+        "-c",
+        "import noai_cli, sys; sys.exit(noai_cli.main())",
+    ]
 
 
 def build_command(config: RunConfig, *, force_yes: bool = False) -> list[str]:
@@ -400,3 +427,64 @@ def run_noai_command(
             register_process(None)
 
     return interpret_result(config, exit_code, logs)
+
+
+def install_noai_package(
+    *,
+    package_spec: str = NOAI_GIT_SPEC,
+    on_output: Callable[[str], None] | None = None,
+    register_process: Callable[[subprocess.Popen | None], None] | None = None,
+) -> tuple[bool, list[str], str]:
+    """Silently install ``noai-watermark`` via pip without any console window.
+
+    Returns ``(success, logs, message)``.
+    """
+    if package_spec.startswith("git+") and not shutil.which("git"):
+        msg = "Git is required to install noai-watermark from GitHub, but 'git' was not found on PATH."
+        if on_output:
+            on_output(msg)
+        return False, [msg], msg
+
+    cmd = [str(find_python_executable()), "-m", "pip", "install", package_spec]
+    env = os.environ.copy()
+    env["NO_COLOR"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=env,
+        **_silent_subprocess_kwargs(),
+    )
+    if register_process:
+        register_process(proc)
+
+    logs: list[str] = []
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            clean = strip_ansi(raw_line).strip()
+            if clean:
+                logs.append(clean)
+                if on_output:
+                    on_output(clean)
+        exit_code = proc.wait()
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if register_process:
+            register_process(None)
+
+    importlib.invalidate_caches()
+    if exit_code == 0 and is_noai_installed():
+        return True, logs, "noai-watermark installed successfully."
+
+    tail = "\n".join(logs[-6:]) if logs else f"pip exited with code {exit_code}."
+    return False, logs, tail

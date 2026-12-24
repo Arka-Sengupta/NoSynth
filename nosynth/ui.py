@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from PIL import Image
-from PyQt5.QtCore import QObject, Qt, QThread, QUrl, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
@@ -35,11 +35,14 @@ from PyQt5.QtWidgets import (
 )
 
 from nosynth.cli_runner import (
+    NOAI_GIT_SPEC,
     OperationMode,
     RunConfig,
     RunResult,
     _silent_subprocess_kwargs,
     check_pending_model_downloads,
+    install_noai_package,
+    is_noai_installed,
     run_noai_command,
 )
 
@@ -361,6 +364,60 @@ class DownloadCheckWorker(QObject):
             self.finished.emit(self.config, exc)
 
 
+def _terminate_subprocess_tree(proc: subprocess.Popen | None) -> None:
+    """Terminate *proc* and any child processes without flashing a console."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                **_silent_subprocess_kwargs(),
+            )
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+class InstallWorker(QObject):
+    outputLine = pyqtSignal(str)
+    finished = pyqtSignal(bool, str)
+
+    def __init__(self, package_spec: str = NOAI_GIT_SPEC) -> None:
+        super().__init__()
+        self.package_spec = package_spec
+        self._proc: subprocess.Popen | None = None
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        _terminate_subprocess_tree(self._proc)
+
+    def run(self) -> None:
+        try:
+            ok, _logs, msg = install_noai_package(
+                package_spec=self.package_spec,
+                on_output=self.outputLine.emit,
+                register_process=self._set_proc,
+            )
+            if self._cancelled:
+                self.finished.emit(False, "Installation cancelled by user.")
+            else:
+                self.finished.emit(ok, msg)
+        except Exception as exc:
+            self.finished.emit(False, str(exc))
+
+    def _set_proc(self, proc: subprocess.Popen | None) -> None:
+        self._proc = proc
+
+
 class ProcessWorker(QObject):
     outputLine = pyqtSignal(str, object, object)  # clean_line, pct|None, status|None
     finished = pyqtSignal(object)  # RunResult or Exception
@@ -374,24 +431,7 @@ class ProcessWorker(QObject):
 
     def cancel(self) -> None:
         self._cancelled = True
-        proc = self._proc
-        if proc is not None and proc.poll() is None:
-            try:
-                if sys.platform == "win32":
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        stdin=subprocess.DEVNULL,
-                        **_silent_subprocess_kwargs(),
-                    )
-                else:
-                    proc.terminate()
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        _terminate_subprocess_tree(self._proc)
 
     def run(self) -> None:
         try:
@@ -430,12 +470,15 @@ class NoSynthWindow(QMainWindow):
         self._worker: ProcessWorker | None = None
         self._dl_thread: QThread | None = None
         self._dl_worker: DownloadCheckWorker | None = None
+        self._install_thread: QThread | None = None
+        self._install_worker: InstallWorker | None = None
         self._current_mode = OperationMode.REMOVE_WATERMARK
         self._last_output_path: Path | None = None
 
         self._build_ui()
         self.setStyleSheet(STYLESHEET)
         self._on_mode_changed(OperationMode.REMOVE_WATERMARK)
+        QTimer.singleShot(50, self._check_noai_on_startup)
 
     def _build_ui(self) -> None:
         scroll = QScrollArea()
@@ -985,7 +1028,64 @@ class NoSynthWindow(QMainWindow):
             self.progress_bar.setRange(0, 0)  # indeterminate until percentage arrives
             self.status_lbl.setText("Starting…")
 
+    def _check_noai_on_startup(self) -> None:
+        if not is_noai_installed():
+            self._start_noai_install()
+
+    def _start_noai_install(self) -> None:
+        if self._install_worker is not None:
+            return
+        self.log_view.clear()
+        self._set_busy(True)
+        self.status_lbl.setText("noai-watermark not found — installing from GitHub…")
+
+        self._install_thread = QThread()
+        self._install_worker = InstallWorker(NOAI_GIT_SPEC)
+        self._install_worker.moveToThread(self._install_thread)
+        self._install_thread.started.connect(self._install_worker.run)
+        self._install_worker.outputLine.connect(self._on_install_output)
+        self._install_worker.finished.connect(self._on_install_finished)
+        self._install_worker.finished.connect(self._install_thread.quit)
+        self._install_thread.finished.connect(self._install_worker.deleteLater)
+        self._install_thread.finished.connect(self._install_thread.deleteLater)
+        self._install_thread.start()
+
+    def _on_install_output(self, line: str) -> None:
+        self.log_view.appendPlainText(line)
+        short = line if len(line) <= 90 else line[:87] + "…"
+        self.status_lbl.setText(f"Installing noai-watermark: {short}")
+
+    def _on_install_finished(self, success: bool, message: str) -> None:
+        self._set_busy(False)
+        self._install_worker = None
+        if success:
+            self._show_result_card(
+                style="ResultSuccess",
+                headline="noai-watermark Installed",
+                detail="Successfully installed noai-watermark. Ready to use!",
+                output_path=None,
+            )
+        else:
+            self._show_result_card(
+                style="ResultError",
+                headline="Setup Failed",
+                detail=f"Could not install noai-watermark automatically.\n{message}",
+                output_path=None,
+            )
+
     def _start_run(self) -> None:
+        if not is_noai_installed():
+            reply = QMessageBox.question(
+                self,
+                "Install noai-watermark",
+                "noai-watermark is not installed yet. Install it from GitHub now?",
+                QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if reply == QMessageBox.Yes:
+                self._start_noai_install()
+            return
+
         config = self._build_config()
         if config is None:
             return
@@ -1057,6 +1157,9 @@ class NoSynthWindow(QMainWindow):
         self._thread.start()
 
     def _cancel_run(self) -> None:
+        if self._install_worker is not None:
+            self.status_lbl.setText("Cancelling installation…")
+            self._install_worker.cancel()
         if self._worker is not None:
             self.status_lbl.setText("Cancelling…")
             self._worker.cancel()
@@ -1156,6 +1259,11 @@ class NoSynthWindow(QMainWindow):
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_output_path.parent)))
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        if self._install_worker is not None:
+            self._install_worker.cancel()
+        if self._install_thread is not None and self._install_thread.isRunning():
+            self._install_thread.quit()
+            self._install_thread.wait(2000)
         if self._worker is not None:
             self._worker.cancel()
         if self._thread is not None and self._thread.isRunning():

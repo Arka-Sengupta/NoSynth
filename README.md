@@ -9,11 +9,10 @@ A windowless desktop GUI wrapper for `noai-watermark` (`v0.1.33`).
 - **Clone Metadata**
 - **Output Control**
 
-## Prerequisites
-- Download the noai-watermark tool through `pip install "git+https://github.com/mertizci/noai-watermark.git"` by pasting it in the terminal
-- Beware you need to have a minimum of 5GB storage as NoAI would download a model to work
-- It would work on your CPU but if you have a dedicated GPU with a min of 4GB VRAM then it would work better
--after doing this launch NoSynth it would automatically work with noai-watermark
+## Prerequisites & First-Run Setup
+- On first launch, NoSynth automatically checks whether `noai-watermark` is installed; if not, it silently runs `pip install "git+https://github.com/mertizci/noai-watermark.git"` inside the GUI (requires Git and internet access).
+- Beware you need to have a minimum of 5GB storage as NoAI would download a model to work.
+- It works on CPU, and runs much faster if you have a dedicated GPU with a minimum of 4GB VRAM.
 
 ## Launching NoSynth
 

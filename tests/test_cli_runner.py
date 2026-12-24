@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from PIL import Image, PngImagePlugin
 
@@ -15,11 +17,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from nosynth.cli_runner import (
+    NOAI_GIT_SPEC,
     OperationMode,
     RunConfig,
     build_command,
     find_noai_executable,
+    install_noai_package,
     interpret_result,
+    is_noai_installed,
     parse_progress_line,
     run_noai_command,
     strip_ansi,
@@ -205,6 +210,58 @@ class TestRealNoaiMetadataIntegration(unittest.TestCase):
             r6 = run_noai_command(RunConfig(mode=OperationMode.CHECK_AI, source=cleaned_out))
             self.assertTrue(r6.success)
             self.assertFalse(r6.ai_detected)
+
+
+class TestAutoInstall(unittest.TestCase):
+    def test_is_noai_installed_true_in_current_env(self) -> None:
+        self.assertTrue(is_noai_installed())
+
+    def test_is_noai_installed_false_when_missing(self) -> None:
+        with (
+            patch("nosynth.cli_runner.shutil.which", return_value=None),
+            patch("nosynth.cli_runner._candidate_noai_paths", return_value=[]),
+            patch("nosynth.cli_runner.importlib.util.find_spec", return_value=None),
+        ):
+            self.assertFalse(is_noai_installed())
+
+    def test_install_requires_git_for_git_spec(self) -> None:
+        seen: list[str] = []
+        with patch("nosynth.cli_runner.shutil.which", return_value=None):
+            ok, logs, msg = install_noai_package(on_output=seen.append)
+        self.assertFalse(ok)
+        self.assertIn("Git is required", msg)
+        self.assertEqual(logs, seen)
+
+    def test_install_runs_pip_with_git_url_silently(self) -> None:
+        class FakeProc:
+            def __init__(self) -> None:
+                self.stdout = io.StringIO(
+                    "Collecting noai-watermark\nSuccessfully installed noai-watermark\n"
+                )
+                self.pid = 1234
+
+            def wait(self) -> int:
+                return 0
+
+        captured: dict = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return FakeProc()
+
+        lines: list[str] = []
+        with (
+            patch("nosynth.cli_runner.shutil.which", return_value="git.exe"),
+            patch("nosynth.cli_runner.subprocess.Popen", side_effect=fake_popen),
+            patch("nosynth.cli_runner.is_noai_installed", return_value=True),
+        ):
+            ok, logs, _msg = install_noai_package(on_output=lines.append)
+
+        self.assertTrue(ok)
+        self.assertEqual(captured["cmd"][-3:], ["pip", "install", NOAI_GIT_SPEC])
+        self.assertEqual(NOAI_GIT_SPEC, "git+https://github.com/mertizci/noai-watermark.git")
+        self.assertIn("Successfully installed noai-watermark", logs)
 
 
 class TestOffscreenGUI(unittest.TestCase):
