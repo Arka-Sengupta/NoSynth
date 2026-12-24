@@ -608,7 +608,7 @@ class NoSynthWindow(QMainWindow):
         str_row = QHBoxLayout()
         str_lbl = QLabel("Regeneration Strength")
         str_lbl.setProperty("class", "SectionTitle")
-        str_hint = QLabel("0.15 recommended for SynthID / Gemini")
+        str_hint = QLabel("0.15 recommended for SynthID")
         str_hint.setProperty("class", "Muted")
         str_row.addWidget(str_lbl)
         str_row.addStretch()
